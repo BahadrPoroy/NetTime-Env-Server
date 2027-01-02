@@ -1,2 +1,12 @@
 secrets.h
+build/
+.vscode/
+.theia/
+*.bak
+*.tmp
+*.log
+Thumbs.db
+Desktop.ini
+.DS_Store
+secrets.h
 HMI.HMI

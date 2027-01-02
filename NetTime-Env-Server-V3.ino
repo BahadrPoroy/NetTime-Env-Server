@@ -26,6 +26,11 @@ String feederStatus = "IDLE";
 long lastFedTime = 0;
 String currentPage = "main";
 
+// Feeder dose tracking (synced from Firebase FeederStatus)
+int feedCount = 0;
+int feedLimit = 1;
+bool manualFeedOverride = false;
+
 // Feeding retry window configuration
 const unsigned long FEED_RETRY_INTERVAL_MS = 30000UL;
 
@@ -37,7 +42,7 @@ TaskHandle_t xUIUpdateTaskHandle = nullptr;
 
 // --- Helper: thread-safe Nextion command ---
 void sendNextionCommand(const String &cmd) {
-  if (xSemaphoreTake(xNextionMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+  if (xSemaphoreTake(xNextionMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
     NextionSerial.print(cmd);
     NextionSerial.write(0xFF);
     NextionSerial.write(0xFF);
@@ -45,6 +50,7 @@ void sendNextionCommand(const String &cmd) {
     xSemaphoreGive(xNextionMutex);
   } else {
     Serial.printf("[Nextion] Mutex timeout, dropped cmd: %s\n", cmd.c_str());
+    netBox.appendLocalLog("NEXTION", "Mutex timeout, dropped cmd", "uart");
   }
 }
 
@@ -74,11 +80,17 @@ int getWeatherPicId(const String &icon) {
 // --- Tasks ---
 
 // 1. Sensor reading
+// Keep DHT reads in TaskSensor with safe interval and error guarding
+// Isolate DHT timing jitter so Core 0 Interrupt WDT is not starved
 void TaskSensor(void *pvParameters) {
   (void)pvParameters;
+  vTaskDelay(pdMS_TO_TICKS(3000));
+
   for (;;) {
-    float t = dhtSensor.readTemperature();
+    // Give Wi-Fi/ISR scheduler breathing room before bit-banging
+    taskYIELD();
     float h = dhtSensor.readHumidity();
+    float t = dhtSensor.readTemperature();
 
     if (!isnan(t) && !isnan(h)) {
       if (xSemaphoreTake(xStateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
@@ -86,8 +98,16 @@ void TaskSensor(void *pvParameters) {
         currentHum = h;
         xSemaphoreGive(xStateMutex);
       }
+      Serial.printf("[Sensor] T=%.1f H=%.1f\n", t, h);
+      char logBuf[64];
+      snprintf(logBuf, sizeof(logBuf), "T=%.1f H=%.1f", t, h);
+      netBox.appendLocalLog("SENSOR", logBuf, "dht");
+    } else {
+      Serial.println("[Sensor] DHT read NaN");
+      netBox.appendLocalLog("SENSOR", "DHT read NaN", "dht");
     }
-    vTaskDelay(pdMS_TO_TICKS(5000));
+
+    vTaskDelay(pdMS_TO_TICKS(10000));
   }
 }
 
@@ -102,14 +122,46 @@ void TaskNextion(void *pvParameters) {
       if (inChar == '\n') {
         nextionCommandBuffer.trim();
         if (nextionCommandBuffer == "FEED") {
-          netBox.broadcastUDP("FEED_NOW");
-          long ts = timeBox.getTimestamp();
+          int localCount = 0;
+          int localLimit = 1;
+          bool localAck = false;
+
           if (xSemaphoreTake(xStateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-            lastFedTime = ts;
+            localCount = feedCount;
+            localLimit = (feedLimit > 0) ? feedLimit : 1;
+            localAck = feederAckReceived;
             xSemaphoreGive(xStateMutex);
+          }
+
+          bool doseIncomplete = (localCount < localLimit) || (!localAck && localCount == 0);
+
+          if (doseIncomplete) {
+            long ts = timeBox.getTimestamp();
+            netBox.broadcastUDP("FEED_NOW");
+
+            if (xSemaphoreTake(xStateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+              lastFedTime = ts;
+              feederStatus = "MANUAL_PENDING";
+              manualFeedOverride = true;
+              xSemaphoreGive(xStateMutex);
+            }
+
+            if (xUIUpdateTaskHandle != nullptr) {
+              xTaskNotifyGive(xUIUpdateTaskHandle);
+            }
+            Serial.printf("[FEEDER] Manual FEED sent (%d/%d, window bypassed)\n", localCount, localLimit);
+            char logBuf[64];
+            snprintf(logBuf, sizeof(logBuf), "Manual FEED sent (%d/%d)", localCount, localLimit);
+            netBox.appendLocalLog("FEEDER", logBuf, "nextion");
+          } else {
+            Serial.printf("[FEEDER] Manual FEED skipped: limit reached (%d/%d)\n", localCount, localLimit);
+            char logBuf[64];
+            snprintf(logBuf, sizeof(logBuf), "Manual FEED skipped (%d/%d)", localCount, localLimit);
+            netBox.appendLocalLog("FEEDER", logBuf, "nextion");
           }
         } else if (nextionCommandBuffer == "RESET") {
           netBox.broadcastUDP("RESTART");
+          netBox.appendLocalLog("FEEDER", "Manual RESET -> UDP RESTART", "nextion");
         } else if (nextionCommandBuffer.startsWith("PAGE:")) {
           String page = nextionCommandBuffer.substring(5);
           page.trim();
@@ -134,7 +186,7 @@ void TaskNextion(void *pvParameters) {
   }
 }
 
-// 3. Network, Firebase, UDP & OTA
+// 3. Network, Firebase, UDP, OTA & Local Log Server
 void TaskNetworkAndLogic(void *pvParameters) {
   (void)pvParameters;
   unsigned long lastFirebaseSync = 0;
@@ -146,6 +198,7 @@ void TaskNetworkAndLogic(void *pvParameters) {
 
   for (;;) {
     netBox.handleOTA();
+    netBox.handleLocalLogServer();
 
     int hour = timeBox.getHour();
     int minute = timeBox.getMinute();
@@ -158,9 +211,12 @@ void TaskNetworkAndLogic(void *pvParameters) {
           lastFedTime = 0;
         }
         feederAckReceived = false;
+        feedCount = 0;
+        manualFeedOverride = false;
         xSemaphoreGive(xStateMutex);
       }
       lastMidnightResetDone = true;
+      netBox.appendLocalLog("SYS", "Midnight feeder state reset", "clock");
     } else if (hour != 0 || minute != 0) {
       lastMidnightResetDone = false;
     }
@@ -173,32 +229,44 @@ void TaskNetworkAndLogic(void *pvParameters) {
         long initLastFed = 0;
         bool initIsFed = false;
         netBox.readFirebase(initIsFed, initLastFed);
+
+        SettingsData fetchedSettings = settingsData;
+        netBox.readSettings(fetchedSettings);
+
         if (xSemaphoreTake(xStateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
           isFed = initIsFed;
           feederAckReceived = initIsFed;
           lastFedTime = initLastFed;
+          settingsData = fetchedSettings;
           xSemaphoreGive(xStateMutex);
         }
-
-        netBox.readSettings(settingsData);
+        netBox.appendLocalLog("FB", "Initial sync completed", "firebase");
       }
 
       String localStatus;
       bool localIsFed;
       bool localAck;
       bool localLimitReached;
+      bool localManualOverride;
+      int localFeedCount;
+      int localFeedLimit;
       long localLastFed;
       float localTemp;
       float localHum;
+      SettingsData localSettings;
 
       if (xSemaphoreTake(xStateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         localStatus = feederStatus;
         localIsFed = isFed;
         localAck = feederAckReceived;
         localLimitReached = feederLimitReached;
+        localManualOverride = manualFeedOverride;
+        localFeedCount = feedCount;
+        localFeedLimit = (feedLimit > 0) ? feedLimit : 1;
         localLastFed = lastFedTime;
         localTemp = currentTemp;
         localHum = currentHum;
+        localSettings = settingsData;
         xSemaphoreGive(xStateMutex);
       }
 
@@ -215,23 +283,26 @@ void TaskNetworkAndLogic(void *pvParameters) {
         }
       }
 
-      bool inFeedingWindow = (settingsData.feederStart <= settingsData.feederEnd)
-                                 ? (hour >= settingsData.feederStart && hour <= settingsData.feederEnd)
-                                 : (hour >= settingsData.feederStart || hour <= settingsData.feederEnd);
+      bool inFeedingWindow = (localSettings.feederStart <= localSettings.feederEnd)
+                               ? (hour >= localSettings.feederStart && hour <= localSettings.feederEnd)
+                               : (hour >= localSettings.feederStart || hour <= localSettings.feederEnd);
 
-      if (inFeedingWindow && !localIsFed && !localLimitReached && !localAck) {
+      bool doseIncomplete = (localFeedCount < localFeedLimit) && !localLimitReached && !localAck;
+
+      if (inFeedingWindow && !localIsFed && doseIncomplete) {
         if (lastFeedBroadcast == 0 || (now - lastFeedBroadcast >= FEED_RETRY_INTERVAL_MS)) {
           lastFeedBroadcast = now;
           Serial.println("[FEEDER] Window active; broadcasting FEED_NOW...");
+          netBox.appendLocalLog("FEEDER", "Window active -> FEED_NOW", "scheduler");
           netBox.broadcastUDP("FEED_NOW");
         }
       }
 
-      if (now - lastFirebaseSync >= 3000 || lastFirebaseSync == 0) {
+      if (now - lastFirebaseSync >= 5000 || lastFirebaseSync == 0) {
         lastFirebaseSync = now;
         netBox.updateFirebase(
-            localTemp, localHum, timeBox.getFormattedTime(),
-            timeBox.getFormattedDate(), ts, localIsFed, localLastFed);
+          localTemp, localHum, timeBox.getFormattedTime(),
+          timeBox.getFormattedDate(), ts, localIsFed, localLastFed);
       }
 
       if (now - lastTriggerCheck >= 2000 || lastTriggerCheck == 0) {
@@ -240,6 +311,13 @@ void TaskNetworkAndLogic(void *pvParameters) {
       }
 
       if (xSemaphoreTake(xStateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (localManualOverride && localStatus != "MANUAL_PENDING") {
+          // Keep manual pending state until external completion/ACK clears it
+          localStatus = "MANUAL_PENDING";
+        }
+        if (localAck || localFeedCount >= localFeedLimit || localStatus == "DONE") {
+          manualFeedOverride = false;
+        }
         feederStatus = localStatus;
         isFed = localIsFed;
         feederAckReceived = localAck;
@@ -277,6 +355,10 @@ void TaskUIUpdate(void *pvParameters) {
     float localHum;
     bool localIsFed;
     bool localLimitReached;
+    bool localManualOverride;
+    int localFeedCount;
+    int localFeedLimit;
+    SettingsData localSettings;
 
     if (xSemaphoreTake(xStateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
       weatherCopy = netBox.currentWeather;
@@ -284,6 +366,10 @@ void TaskUIUpdate(void *pvParameters) {
       localHum = currentHum;
       localIsFed = isFed;
       localLimitReached = feederLimitReached;
+      localManualOverride = manualFeedOverride;
+      localFeedCount = feedCount;
+      localFeedLimit = (feedLimit > 0) ? feedLimit : 1;
+      localSettings = settingsData;
       xSemaphoreGive(xStateMutex);
     }
 
@@ -299,13 +385,16 @@ void TaskUIUpdate(void *pvParameters) {
     sendNextionCommand("inHum.txt=\"" + String(localHum, 1) + "%\"");
 
     int hour = timeBox.getHour();
-    if (localIsFed || localLimitReached) {
+    if (localFeedCount >= localFeedLimit || localIsFed || localLimitReached) {
       sendNextionCommand("feeder.txt=\"Beslendi\"");
       sendNextionCommand("feeder.pco=2016");
-    } else if (hour <= settingsData.feederStart) {
+    } else if (localManualOverride) {
+      sendNextionCommand("feeder.txt=\"Besleniyor\"");
+      sendNextionCommand("feeder.pco=65504");
+    } else if (hour <= localSettings.feederStart) {
       sendNextionCommand("feeder.txt=\"Bekleniyor\"");
       sendNextionCommand("feeder.pco=65504");
-    } else if (hour > settingsData.feederEnd) {
+    } else if (hour > localSettings.feederEnd) {
       sendNextionCommand("feeder.txt=\"HATA\"");
       sendNextionCommand("feeder.pco=63488");
     }
@@ -314,7 +403,7 @@ void TaskUIUpdate(void *pvParameters) {
     if (weatherCopy.sunset > weatherCopy.sunrise) {
       bool itIsDaytime = (nowTs >= weatherCopy.sunrise && nowTs < weatherCopy.sunset);
       if (!lastDayStateValid || itIsDaytime != lastDayState) {
-        sendNextionCommand("dim=" + String(itIsDaytime ? settingsData.dayBright : settingsData.nightBright));
+        sendNextionCommand("dim=" + String(itIsDaytime ? localSettings.dayBright : localSettings.nightBright));
         lastDayState = itIsDaytime;
         lastDayStateValid = true;
       }
@@ -344,7 +433,18 @@ void TaskReadSettings(void *pvParameters) {
   (void)pvParameters;
   vTaskDelay(pdMS_TO_TICKS(15000));
   for (;;) {
-    netBox.readSettings(settingsData);
+    SettingsData fetchedSettings;
+    if (xSemaphoreTake(xStateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+      fetchedSettings = settingsData;
+      xSemaphoreGive(xStateMutex);
+    }
+
+    netBox.readSettings(fetchedSettings);
+
+    if (xSemaphoreTake(xStateMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+      settingsData = fetchedSettings;
+      xSemaphoreGive(xStateMutex);
+    }
     vTaskDelay(pdMS_TO_TICKS(900000UL));
   }
 }
@@ -364,7 +464,7 @@ void setup() {
   dhtSensor.begin();
 
   Serial.println("[BOOT] 3. Creating tasks (Firebase initial sync deferred)");
-  // Core 1: Network, Firebase, settings, and weather tasks
+  // Core 1: Network, Firebase, settings, weather, and local log server tasks
   xTaskCreatePinnedToCore(TaskNetworkAndLogic, "NetLogicTask", 8192, nullptr, 2, nullptr, 1);
   xTaskCreatePinnedToCore(TaskWeatherUpdate, "openWeather", 8192, nullptr, 1, nullptr, 1);
   xTaskCreatePinnedToCore(TaskReadSettings, "SettingsTask", 10240, nullptr, 1, nullptr, 1);
@@ -372,10 +472,11 @@ void setup() {
   // Core 0: UI, Nextion UART, clock, and sensor tasks
   xTaskCreatePinnedToCore(TaskNextion, "NextionTask", 4096, nullptr, 2, nullptr, 0);
   xTaskCreatePinnedToCore(TaskUIUpdate, "UIUpdateTask", 4096, nullptr, 1, &xUIUpdateTaskHandle, 0);
-  xTaskCreatePinnedToCore(TaskClock, "ClockTask", 2048, nullptr, 1, nullptr, 0);
-  xTaskCreatePinnedToCore(TaskSensor, "SensorTask", 2048, nullptr, 1, nullptr, 0);
+  xTaskCreatePinnedToCore(TaskClock, "ClockTask", 3072, nullptr, 1, nullptr, 0);
+  xTaskCreatePinnedToCore(TaskSensor, "SensorTask", 4096, nullptr, 1, nullptr, 0);
 
   Serial.println("[BOOT] 4. Scheduler active");
+  netBox.appendLocalLog("BOOT", "Scheduler active", "rtos");
 }
 
 void loop() {
